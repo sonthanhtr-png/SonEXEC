@@ -1,0 +1,11 @@
+streamlit>=1.35
+pandas>=2.2
+numpy>=1.26
+MetaTrader5>=5.0.45
+requests>=2.32
+python-dotenv>=1.0
+APScheduler>=3.10
+watchdog>=4.0
+plyer>=2.1
+pystray>=0.19
+Pillow>=10.0
