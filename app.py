@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modules.adjustment_reader import AdjustmentReader
+from modules.adjustment_reader import normalize_adjustment_action
 from modules.breakeven_engine import BreakevenEngine
 from modules.config_manager import ConfigManager
 from modules.execution_engine import ExecutionEngine
@@ -27,6 +30,21 @@ from modules.windows_service import disable_startup, enable_startup
 
 
 st.set_page_config(page_title="SonEXEC", page_icon="SE", layout="wide")
+
+ACTION_LABELS = {
+    "HOLD_POSITION": "Giữ lệnh",
+    "ADJUST_TRAILING": "Siết trailing stop",
+    "MOVE_TO_BREAKEVEN": "Dời stop loss về hòa vốn",
+    "PARTIAL_CLOSE": "Chốt lời một phần",
+    "CLOSE_POSITION": "Đóng lệnh",
+    "LOCK_PROFIT": "Khóa lợi nhuận",
+    "DISABLE_NEW_ENTRY": "Không mở thêm lệnh mới",
+}
+
+
+def vi_action(action: str | None) -> str:
+    normalized = normalize_adjustment_action(action)[0]
+    return ACTION_LABELS.get(normalized, normalized)
 
 
 def path_in_project(relative: str) -> Path:
@@ -51,6 +69,10 @@ def init_state() -> None:
         )
     if "trailing_engine" not in st.session_state:
         st.session_state.trailing_engine = None
+    if "last_position_automation_run" not in st.session_state:
+        st.session_state.last_position_automation_run = 0.0
+    if "position_automation_log_keys" not in st.session_state:
+        st.session_state.position_automation_log_keys = {}
 
 
 def build_engines() -> dict[str, Any]:
@@ -244,38 +266,71 @@ def render_positions(engines: dict[str, Any]) -> None:
 
 def render_trailing(engines: dict[str, Any]) -> None:
     config = st.session_state.config
-    st.subheader("Trailing Stop")
+    st.subheader("Dời SL theo giá")
     col1, col2, col3, col4 = st.columns(4)
-    config["trailing_enabled"] = col1.toggle("Bật trailing mặc định", value=bool(config.get("trailing_enabled")))
-    config["trailing_mode"] = col2.selectbox("Trailing mode", ["fixed", "ATR", "structure", "SonFED"], index=["fixed", "ATR", "structure", "SonFED"].index(config.get("trailing_mode", "fixed")))
-    config["trailing_start"] = col3.number_input("Trailing start", value=float(config.get("trailing_start", 10)), step=0.5)
-    config["trailing_distance"] = col4.number_input("Trailing distance", value=float(config.get("trailing_distance", 5)), step=0.5)
+    config["trailing_enabled"] = col1.toggle("Bật dời SL theo giá mặc định", value=bool(config.get("trailing_enabled")), help="Khi bật, SonEXEC có thể tự kéo stop loss theo hướng có lợi.")
+    config["trailing_mode"] = col2.selectbox("Cách dời SL", ["fixed", "ATR", "structure", "SonFED"], index=["fixed", "ATR", "structure", "SonFED"].index(config.get("trailing_mode", "fixed")), help="ATR thường phù hợp XAUUSD vì tự nới/chặt theo biến động thị trường.")
+    config["trailing_start"] = col3.number_input("Bắt đầu dời SL khi lời", value=float(config.get("trailing_start", 10)), step=0.5, help="Lệnh phải lời ít nhất mức này thì SonEXEC mới bắt đầu kéo SL.")
+    config["trailing_distance"] = col4.number_input("Khoảng cách SL theo giá", value=float(config.get("trailing_distance", 5)), step=0.5, help="Khoảng cách giữa giá hiện tại và stop loss mới.")
     col1, col2 = st.columns(2)
-    config["trailing_step"] = col1.number_input("Trailing step", value=float(config.get("trailing_step", 1)), step=0.1)
-    config["atr_multiplier"] = col2.number_input("ATR multiplier", value=float(config.get("atr_multiplier", 1.5)), step=0.1)
-    if st.button("Lưu cấu hình trailing"):
+    config["trailing_step"] = col1.number_input("Mỗi lần dời tối thiểu", value=float(config.get("trailing_step", 1)), step=0.1)
+    config["atr_multiplier"] = col2.number_input("Độ rộng theo ATR", value=float(config.get("atr_multiplier", 1.5)), step=0.1, help="Số càng lớn thì stop loss càng rộng, ít bị quét hơn nhưng bảo vệ lợi nhuận chậm hơn.")
+    if st.button("Lưu cấu hình dời SL"):
         save_config(config)
-    if st.button("Chạy trailing ngay"):
+    if st.button("Chạy dời SL ngay"):
         messages = engines["trailing"].apply_all(config["symbol"])
-        st.info("\n".join(messages) if messages else "Chưa có trailing nào cần cập nhật.")
+        st.info("\n".join(messages) if messages else "Chưa có stop loss nào cần cập nhật.")
+
+    st.divider()
+    st.subheader("Automation quản lý lệnh")
+    col1, col2, col3 = st.columns(3)
+    config["position_management_enabled"] = col1.toggle(
+        "Bật tự động quản lý lệnh",
+        value=bool(config.get("position_management_enabled", False)),
+    )
+    config["position_management_interval_seconds"] = col2.number_input(
+        "Chu kỳ kiểm tra lệnh (giây)",
+        min_value=3,
+        max_value=300,
+        value=int(config.get("position_management_interval_seconds", 10)),
+        step=1,
+    )
+    config["allow_position_management"] = col3.toggle(
+        "Cho phép quản lý lệnh đang mở",
+        value=bool(config.get("allow_position_management", False)),
+        help="Tính năng này không mở lệnh mới. Nó chỉ dời stop loss, khóa lợi nhuận, trailing stop hoặc chốt lời một phần cho lệnh đang mở.",
+    )
+    if st.button("Chạy automation 1 lần"):
+        st.info("\n".join(run_position_automation(engines)))
+
+    if config.get("position_management_enabled", False):
+        interval = int(config.get("position_management_interval_seconds", 10))
+        now = time.time()
+        if now - float(st.session_state.last_position_automation_run) >= interval:
+            st.session_state.last_position_automation_run = now
+            st.info("\n".join(run_position_automation(engines)))
+        components.html(
+            f"<script>setTimeout(() => window.parent.location.reload(), {interval * 1000});</script>",
+            height=0,
+        )
 
 
 def render_risk(engines: dict[str, Any]) -> None:
     config = st.session_state.config
-    st.subheader("Risk Manager")
+    st.subheader("Quản lý rủi ro")
     col1, col2, col3 = st.columns(3)
-    config["max_lot_per_trade"] = col1.number_input("Max lot mỗi lệnh", value=float(config["max_lot_per_trade"]), min_value=0.01, step=0.01)
-    config["max_total_lot"] = col2.number_input("Max tổng lot", value=float(config["max_total_lot"]), min_value=0.01, step=0.01)
-    config["max_open_trades"] = col3.number_input("Max open trades", value=int(config["max_open_trades"]), min_value=1, step=1)
+    config["max_lot_per_trade"] = col1.number_input("Lot tối đa mỗi lệnh", value=float(config["max_lot_per_trade"]), min_value=0.01, step=0.01, help="Giới hạn khối lượng cho một lệnh để tránh rủi ro quá lớn.")
+    config["max_total_lot"] = col2.number_input("Tổng lot tối đa", value=float(config["max_total_lot"]), min_value=0.01, step=0.01, help="Tổng khối lượng tất cả lệnh đang mở không được vượt mức này.")
+    config["max_open_trades"] = col3.number_input("Số lệnh mở tối đa", value=int(config["max_open_trades"]), min_value=1, step=1)
     col1, col2, col3 = st.columns(3)
-    config["max_drawdown_percent"] = col1.number_input("Max drawdown tổng (%)", value=float(config["max_drawdown_percent"]), step=0.5)
-    config["max_daily_drawdown_percent"] = col2.number_input("Max drawdown ngày (%)", value=float(config["max_daily_drawdown_percent"]), step=0.5)
-    config["max_spread_points"] = col3.number_input("Spread tối đa (points)", value=float(config["max_spread_points"]), step=10.0)
+    config["max_drawdown_percent"] = col1.number_input("Lỗ tối đa tài khoản (%)", value=float(config["max_drawdown_percent"]), step=0.5)
+    config["max_daily_drawdown_percent"] = col2.number_input("Lỗ tối đa trong ngày (%)", value=float(config["max_daily_drawdown_percent"]), step=0.5)
+    config["max_spread_points"] = col3.number_input("Spread tối đa (points)", value=float(config["max_spread_points"]), step=10.0, help="Spread cao làm lệnh bất lợi ngay khi vừa vào.")
     col1, col2, col3 = st.columns(3)
     config["trade_locked"] = col1.toggle("Khóa giao dịch", value=bool(config["trade_locked"]))
     config["news_protection_enabled"] = col2.toggle("Khóa trước/sau tin", value=bool(config["news_protection_enabled"]))
-    config["hedge_enabled"] = col3.toggle("Cho phép hedge", value=bool(config["hedge_enabled"]))
-    if st.button("Lưu Risk Manager"):
+    config["hedge_enabled"] = col3.toggle("Cho phép hedge", value=bool(config["hedge_enabled"]), help="Chỉ bật nếu bạn hiểu rõ cách khóa lệnh hai chiều.")
+    if st.button("Lưu quản lý rủi ro"):
         save_config(config)
 
 
@@ -300,15 +355,16 @@ def render_signal(engines: dict[str, Any]) -> None:
 def apply_adjustment(engines: dict[str, Any], item: dict[str, Any]) -> str:
     mt5 = engines["mt5"]
     ticket = int(item.get("ticket", 0))
-    action = item.get("action")
+    action = normalize_adjustment_action(item.get("action"))[0]
     if action == "ADJUST_SL":
         return mt5.modify_position(ticket, sl=item.get("new_sl")).message
     if action == "ADJUST_TP":
         return mt5.modify_position(ticket, tp=item.get("new_tp")).message
     if action == "MOVE_TO_BREAKEVEN":
         return engines["breakeven"].move_to_breakeven(ticket)[1]
-    if action == "REDUCE_POSITION":
-        return engines["partial"].close_percent(ticket, float(item.get("reduce_percent", 50)))[1]
+    if action == "PARTIAL_CLOSE":
+        percent = item.get("partial_close_percent", item.get("reduce_percent", 50))
+        return engines["partial"].close_percent(ticket, float(percent or 50))[1]
     if action == "CLOSE_POSITION":
         return mt5.close_position(ticket).message
     if action in {"ENABLE_TRAILING", "ADJUST_TRAILING"}:
@@ -316,9 +372,60 @@ def apply_adjustment(engines: dict[str, Any], item: dict[str, Any]) -> str:
     if action == "DISABLE_TRAILING":
         engines["trailing"].set_enabled(ticket, False)
         return f"Đã tắt trailing cho lệnh #{ticket}."
+    if action == "LOCK_PROFIT":
+        return engines["breakeven"].move_to_breakeven(ticket)[1]
     if action == "HEDGE_POSITION":
         return "SonEXEC chỉ hedge khi người dùng bật hedge và xác nhận thủ công."
     return "Không có hành động cần áp dụng."
+
+
+def _automation_log_once(engines: dict[str, Any], key: str, message: str, level: str = "info", ttl: int = 30) -> None:
+    now = time.time()
+    keys = st.session_state.position_automation_log_keys
+    keys.update({k: v for k, v in keys.items() if now - float(v) <= ttl})
+    if key in keys:
+        return
+    keys[key] = now
+    engines["journal"].log_event(message, level)
+
+
+def run_position_automation(engines: dict[str, Any]) -> list[str]:
+    config = st.session_state.config
+    if not config.get("allow_position_management", False) and config.get("trade_mode") != "Tự động hoàn toàn":
+        message = "Automation quản lý lệnh bị chặn: Auto Trade tắt và chưa bật Cho phép quản lý lệnh đang mở."
+        engines["journal"].log_event(message, "warning")
+        return [message]
+
+    symbol = config["symbol"]
+    messages: list[str] = []
+    positions = engines["mt5"].positions(symbol)
+    if not positions:
+        return ["Không có lệnh đang mở để quản lý."]
+
+    adjustments = engines["adjustment_reader"].read()
+    for item in adjustments:
+        action = item.get("action", "HOLD_POSITION")
+        if action in {"HOLD_POSITION", "DISABLE_NEW_ENTRY"}:
+            continue
+        message = apply_adjustment(engines, item)
+        messages.append(message)
+        key = f"{item.get('ticket')}|{action}|{item.get('new_sl')}|{int(time.time() // 30)}"
+        _automation_log_once(engines, key, message, "info")
+
+    for message in engines["breakeven"].auto_apply(symbol):
+        messages.append(message)
+        _automation_log_once(engines, f"breakeven|{message}|{int(time.time() // 30)}", message, "info")
+
+    for message in engines["partial"].auto_apply_tp_levels(symbol):
+        messages.append(message)
+        _automation_log_once(engines, f"partial|{message}|{int(time.time() // 30)}", message, "info")
+
+    for message in engines["trailing"].apply_all(symbol):
+        messages.append(message)
+        _automation_log_once(engines, f"trailing|{message}|{int(time.time() // 30)}", message, "info")
+
+    engines["position"].write_trade_status(symbol, engines["trailing"].state)
+    return messages or ["Automation đã kiểm tra xong, chưa có thay đổi cần áp dụng."]
 
 
 def render_adjustments(engines: dict[str, Any]) -> None:
@@ -329,9 +436,12 @@ def render_adjustments(engines: dict[str, Any]) -> None:
         st.info("Chưa có đề xuất điều chỉnh.")
         return
     for idx, item in enumerate(adjustments):
-        with st.expander(f"{item.get('action')} cho lệnh #{item.get('ticket')} - confidence {item.get('confidence', 0)}"):
+        confidence = item.get("ai_confidence", item.get("confidence", 0))
+        with st.expander(f"{vi_action(item.get('action'))} cho lệnh #{item.get('ticket')} - độ tin cậy AI {confidence}%"):
             st.json(item)
-            confidence_ok = float(item.get("confidence", 0) or 0) >= float(config["confidence_threshold"])
+            if item.get("reader_warning"):
+                st.warning(item["reader_warning"])
+            confidence_ok = float(confidence or 0) >= float(config["confidence_threshold"])
             if config["adjustment_mode"] == "Chỉ gợi ý":
                 st.info("Đang ở chế độ Chỉ gợi ý, SonEXEC không tự chỉnh lệnh.")
             elif config["adjustment_mode"] == "Hỏi xác nhận":
@@ -341,7 +451,7 @@ def render_adjustments(engines: dict[str, Any]) -> None:
                 if confidence_ok:
                     st.info(apply_adjustment(engines, item))
                 else:
-                    st.warning("Không áp dụng vì confidence thấp hơn ngưỡng.")
+                    st.warning("Không áp dụng vì độ tin cậy AI thấp hơn ngưỡng.")
 
 
 def render_journal(engines: dict[str, Any]) -> None:
@@ -375,11 +485,11 @@ def render_settings() -> None:
     config["default_lot"] = col2.number_input("Lot mặc định", value=float(config["default_lot"]), min_value=0.01, step=0.01)
     config["risk_percent"] = col3.number_input("Risk %", value=float(config["risk_percent"]), min_value=0.1, step=0.1)
     col1, col2, col3 = st.columns(3)
-    config["confidence_threshold"] = col1.number_input("Ngưỡng confidence", value=int(config["confidence_threshold"]), min_value=0, max_value=100, step=1)
-    config["signal_max_age_seconds"] = col2.number_input("Signal tối đa bao nhiêu giây", value=int(config["signal_max_age_seconds"]), min_value=1, step=1)
+    config["confidence_threshold"] = col1.number_input("Độ tin cậy AI tối thiểu", value=int(config["confidence_threshold"]), min_value=0, max_value=100, step=1, help="SonEXEC chỉ xử lý tín hiệu khi AI đủ tự tin. Người mới nên dùng 70 trở lên.")
+    config["signal_max_age_seconds"] = col2.number_input("Tín hiệu còn hiệu lực trong bao lâu (giây)", value=int(config["signal_max_age_seconds"]), min_value=1, step=1)
     config["min_seconds_between_orders"] = col3.number_input("Chống spam lệnh (giây)", value=int(config["min_seconds_between_orders"]), min_value=0, step=1)
     col1, col2, col3 = st.columns(3)
-    config["require_stop_loss"] = col1.toggle("Luôn yêu cầu SL", value=bool(config["require_stop_loss"]))
+    config["require_stop_loss"] = col1.toggle("Luôn yêu cầu stop loss", value=bool(config["require_stop_loss"]))
     config["telegram_enabled"] = col2.toggle("Bật Telegram", value=bool(config["telegram_enabled"]))
     config["run_in_background"] = col3.toggle("Chạy nền", value=bool(config["run_in_background"]))
     config["auto_start_windows"] = st.toggle("Tự khởi động cùng Windows", value=bool(config["auto_start_windows"]))

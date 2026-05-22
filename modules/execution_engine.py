@@ -27,6 +27,24 @@ class ExecutionEngine:
             return False, f"Chống spam lệnh: cần chờ thêm {int(wait - elapsed)} giây."
         return True, ""
 
+    def _policy_position_ok(self, symbol: str, action: str, lot: float, policy: dict[str, Any]) -> tuple[bool, str]:
+        if action not in {"BUY", "SELL"}:
+            return True, ""
+        positions = [p for p in self.mt5.positions(symbol) if p.get("type_name") == action]
+        count = len(positions)
+        current_volume = sum(float(p.get("volume", 0) or 0) for p in positions)
+        if action == "BUY":
+            max_orders = int(policy.get("max_buy_orders", self.config.get("max_open_trades", 3)) or 0)
+            max_volume = float(policy.get("max_buy_volume", self.config.get("max_total_lot", 0.3)) or 0)
+        else:
+            max_orders = int(policy.get("max_sell_orders", self.config.get("max_open_trades", 3)) or 0)
+            max_volume = float(policy.get("max_sell_volume", self.config.get("max_total_lot", 0.3)) or 0)
+        if max_orders >= 0 and count >= max_orders:
+            return False, f"Không mở thêm {action}: đã đạt số lệnh tối đa theo policy SonFED ({max_orders})."
+        if max_volume > 0 and current_volume + lot > max_volume + 1e-9:
+            return False, f"Không mở thêm {action}: tổng khối lượng sẽ vượt policy SonFED ({max_volume} lot)."
+        return True, ""
+
     def open_manual_order(self, symbol: str, order_type: str, lot: float, sl: float | None, tp: float | None, comment: str, magic: int) -> MT5Result:
         lot = min(float(lot), float(self.config["max_lot_per_trade"]))
         account = self.mt5.account_info()
@@ -73,15 +91,20 @@ class ExecutionEngine:
             self.journal.log_event(message)
             return MT5Result(False, message)
         symbol = self.config["symbol"]
+        policy = signal.get("policy", {}) if isinstance(signal.get("policy"), dict) else {}
         if action in {"BUY", "SELL"}:
             bid, ask = self.mt5.bid_ask(symbol)
             entry = ask if action == "BUY" else bid
             sl = signal.get("stop_loss")
-            lot = float(signal.get("lot") or self.config["default_lot"])
+            lot = float(signal.get("lot") or policy.get("default_lot") or self.config["default_lot"])
             if self.config.get("lot_mode") == "Lot theo % rủi ro" and entry:
                 lot = self.risk.calculate_lot_by_risk(self.mt5.account_info(), float(entry), sl)
             if self.config.get("lot_mode") == "Lot theo SonFED":
                 lot = min(lot, float(self.config["max_lot_per_trade"]))
+            policy_ok, policy_reason = self._policy_position_ok(symbol, action, lot, policy)
+            if not policy_ok:
+                self.journal.log_event(policy_reason, "warning")
+                return MT5Result(False, policy_reason)
             return self.open_manual_order(symbol, action, lot, sl, signal.get("take_profit"), "SonFED auto", int(self.config["magic_number"]))
         if action == "CLOSE_BUY":
             return self.close_by_type("BUY", symbol)

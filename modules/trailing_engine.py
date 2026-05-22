@@ -61,8 +61,27 @@ class TrailingEngine:
 
     def apply_sonfed_adjustment(self, adjustment: dict[str, Any]) -> str:
         ticket = int(adjustment["ticket"])
-        mode = adjustment.get("new_trailing_mode", "SonFED")
+        mode = adjustment.get("new_trailing_mode") or adjustment.get("new_sl_mode") or "SonFED"
         self.set_enabled(ticket, True, mode)
         if "trailing_distance" in adjustment:
             self.state[ticket]["distance"] = float(adjustment["trailing_distance"])
+        new_sl = adjustment.get("new_sl")
+        if new_sl:
+            pos = next((p for p in self.mt5.positions() if int(p["ticket"]) == ticket), None)
+            result = self.mt5.modify_position(ticket, sl=float(new_sl), tp=pos.get("tp") if pos else None)
+            old_sl = pos.get("sl") if pos else None
+            self.journal.log_event(
+                "SonEXEC áp dụng trailing từ SonFED.",
+                "info" if result.ok else "error",
+                {
+                    "ticket": ticket,
+                    "symbol": adjustment.get("symbol"),
+                    "action": adjustment.get("action"),
+                    "old_sl": old_sl,
+                    "new_sl": new_sl,
+                    "reason": adjustment.get("reason", ""),
+                    "status": "success" if result.ok else "fail",
+                },
+            )
+            return result.message
         return f"Đã bật trailing theo đề xuất SonFED cho lệnh #{ticket}."
